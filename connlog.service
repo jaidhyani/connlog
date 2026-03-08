@@ -1,0 +1,14 @@
+[Unit]
+Description=Connection Logger
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/connlog
+Restart=always
+RestartSec=5
+MemoryMax=50M
+Nice=19
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Lightweight connection logger. Polls ss for established TCP connections,
+records new ones to a sqlite database with interface info.
+
+Requires: Python 3.6+, ss (iproute2), ip (iproute2)
+No pip dependencies.
+"""
+
+import argparse
+import subprocess
+import sqlite3
+import time
+import signal
+import sys
+
+DEFAULT_DB_PATH = "/var/log/connlog.db"
+DEFAULT_POLL_INTERVAL = 10
+DEFAULT_RETENTION_DAYS = 90
+
+
+def init_db(db):
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS connections (
+            id INTEGER PRIMARY KEY,
+            ts REAL NOT NULL,
+            proto TEXT NOT NULL,
+            local_addr TEXT NOT NULL,
+            local_port INTEGER NOT NULL,
+            remote_addr TEXT NOT NULL,
+            remote_port INTEGER NOT NULL,
+            iface TEXT,
+            process TEXT
+        )
+    """)
+    db.execute("CREATE INDEX IF NOT EXISTS idx_ts ON connections(ts)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_local_port ON connections(local_port)")
+    db.commit()
+
+
+def get_interface_for_addr(addr, route_cache):
+    if addr in route_cache:
+        return route_cache[addr]
+    try:
+        out = subprocess.check_output(
+            ["ip", "route", "get", addr],
+            stderr=subprocess.DEVNULL, timeout=2
+        ).decode()
+        parts = out.split()
+        if "dev" in parts:
+            iface = parts[parts.index("dev") + 1]
+            route_cache[addr] = iface
+            return iface
+    except Exception:
+        pass
+    route_cache[addr] = None
+    return None
+
+
+def split_addr_port(s):
+    if s.startswith("["):
+        bracket_end = s.index("]")
+        return s[1:bracket_end], int(s[bracket_end + 2:])
+    last_colon = s.rfind(":")
+    return s[:last_colon], int(s[last_colon + 1:])
+
+
+def parse_ss_output(lines):
+    conns = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+
+        process = None
+        if len(parts) > 5:
+            rest = " ".join(parts[5:])
+            if "users:" in rest:
+                start = rest.find('"')
+                end = rest.find('"', start + 1)
+                if start >= 0 and end > start:
+                    process = rest[start + 1:end]
+
+        try:
+            laddr, lport = split_addr_port(parts[3])
+            raddr, rport = split_addr_port(parts[4])
+        except (ValueError, IndexError):
+            continue
+
+        conns.append((laddr, lport, raddr, rport, process))
+    return conns
+
+
+def poll_and_log(db, seen, route_cache):
+    try:
+        out = subprocess.check_output(
+            ["ss", "-tnpH"],
+            stderr=subprocess.DEVNULL, timeout=5
+        ).decode()
+    except Exception:
+        return
+
+    now = time.time()
+    conns = parse_ss_output(out.strip().split("\n"))
+    new_rows = []
+
+    for laddr, lport, raddr, rport, process in conns:
+        key = (laddr, lport, raddr, rport)
+        if key in seen:
+            continue
+        seen.add(key)
+        iface = get_interface_for_addr(raddr, route_cache)
+        new_rows.append((now, "tcp", laddr, lport, raddr, rport, iface, process))
+
+    if new_rows:
+        db.executemany(
+            "INSERT INTO connections (ts, proto, local_addr, local_port, "
+            "remote_addr, remote_port, iface, process) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            new_rows
+        )
+        db.commit()
+
+
+def prune_old(db, retention_days):
+    cutoff = time.time() - (retention_days * 86400)
+    db.execute("DELETE FROM connections WHERE ts < ?", (cutoff,))
+    db.commit()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Lightweight TCP connection logger")
+    parser.add_argument("--db", default=DEFAULT_DB_PATH,
+                        help=f"Path to sqlite database (default: {DEFAULT_DB_PATH})")
+    parser.add_argument("--interval", type=int, default=DEFAULT_POLL_INTERVAL,
+                        help=f"Poll interval in seconds (default: {DEFAULT_POLL_INTERVAL})")
+    parser.add_argument("--retention", type=int, default=DEFAULT_RETENTION_DAYS,
+                        help=f"Days to retain records (default: {DEFAULT_RETENTION_DAYS})")
+    args = parser.parse_args()
+
+    db = sqlite3.connect(args.db)
+    db.execute("PRAGMA journal_mode=WAL")
+    init_db(db)
+
+    seen = set()
+    route_cache = {}
+    prune_counter = 0
+    cycles_per_hour = 3600 // args.interval
+
+    def shutdown(sig, frame):
+        db.close()
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+
+    while True:
+        poll_and_log(db, seen, route_cache)
+        prune_counter += 1
+        if prune_counter >= cycles_per_hour:
+            prune_old(db, args.retention)
+            seen.clear()
+            route_cache.clear()
+            prune_counter = 0
+        time.sleep(args.interval)
+
+
+if __name__ == "__main__":
+    main()
